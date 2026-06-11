@@ -1,16 +1,34 @@
 # Multimodal RAG Setup Guide
 
-LightRAG with multimodal support — PDFs uploaded via the WebUI have their images, charts, and tables described by a vision model and ingested into the knowledge graph alongside text.
+LightRAG with multimodal support — fully local, no cloud API required. PDFs uploaded via the WebUI have their images, charts, and tables described by a local vision model (llava) and ingested into the knowledge graph alongside text.
 
 ## Prerequisites
 
 - Docker + Docker Compose
-- An OpenAI-compatible API key (model must support vision, e.g. `gpt-4.1-nano`, `gpt-4o`)
+- [Ollama](https://ollama.com) installed and running on the host
 - NVIDIA GPU + drivers (Linux GPU path only)
 
 ---
 
-## 1. Clone and configure
+## 1. Pull Ollama models
+
+Three models are required. Pull them before starting Docker:
+
+```bash
+ollama pull nomic-embed-text   # 274 MB — embeddings
+ollama pull qwen2.5:7b         # 4.7 GB — LLM (entity extraction, querying)
+ollama pull llava:7b           # 4.7 GB — VLM (image/chart description)
+```
+
+Verify all three are present:
+
+```bash
+ollama list
+```
+
+---
+
+## 2. Clone and configure
 
 ```bash
 git clone https://github.com/avadhutc/LightRAG.git
@@ -18,34 +36,41 @@ cd LightRAG
 cp env.example .env
 ```
 
-Open `.env` and set at minimum:
+The `.env` is already configured for Ollama. The key settings:
 
 ```env
-# LLM — must be a vision-capable model
-LLM_BINDING=openai
-LLM_BINDING_HOST=https://api.openai.com/v1
-LLM_BINDING_API_KEY=sk-...
-LLM_MODEL=gpt-4.1-nano
+# LLM
+LLM_BINDING=ollama
+LLM_BINDING_HOST=http://host.docker.internal:11434
+LLM_MODEL=qwen2.5:7b
 
 # Embedding
-EMBEDDING_BINDING=openai
-EMBEDDING_BINDING_HOST=https://api.openai.com/v1
-EMBEDDING_BINDING_API_KEY=sk-...
-EMBEDDING_MODEL=text-embedding-3-large
-EMBEDDING_DIM=3072
+EMBEDDING_BINDING=ollama
+EMBEDDING_BINDING_HOST=http://host.docker.internal:11434
+EMBEDDING_MODEL=nomic-embed-text
+EMBEDDING_DIM=768
+EMBEDDING_USE_BASE64=false
 
-# Multimodal — route PDFs through Docling, enable VLM image analysis
+# VLM (image/chart analysis)
+VLM_PROCESS_ENABLE=true
+VLM_LLM_BINDING=ollama
+VLM_LLM_MODEL=llava:7b
+VLM_LLM_BINDING_HOST=http://host.docker.internal:11434
+VLM_LLM_TIMEOUT=900
+
+# Multimodal — route PDFs through Docling
 LIGHTRAG_PARSER=pdf:docling-iteP,docx:native-iteP,*:legacy-R
 DOCLING_ENDPOINT=http://docling:5001
-VLM_PROCESS_ENABLE=true
 ```
 
+> `host.docker.internal` resolves to the host machine from inside Docker — this is how the container reaches Ollama. On Linux this is handled automatically by the `extra_hosts` entry in `docker-compose.yml`; no manual change needed.
+> `VLM_LLM_TIMEOUT=900` — CPU inference with `llava:7b` can take several minutes per image. This is safe to leave at 900s on GPU too (inference will just finish much faster).
 > `docling-iteP` means: image (`i`) + table (`t`) + equation (`e`) modality analysis, paragraph chunking (`P`).
 > `DOCLING_ENDPOINT=http://docling:5001` uses the Docker Compose service name — do not change this to `localhost`.
 
 ---
 
-## 2. Start containers
+## 3. Start containers
 
 ### CPU (Windows / Linux)
 
@@ -59,6 +84,7 @@ docker compose up -d
 docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
 ```
 
+> This override enables GPU acceleration for the **Docling** document parser container only. Ollama runs on the host and uses the GPU automatically — no changes to `.env` or the compose files are needed for Ollama GPU inference.
 > For CUDA 12.1 GPUs edit `docker-compose.gpu.yml` and change the image tag to `docling-serve-cu121:main`.
 
 Two containers start:
@@ -75,7 +101,7 @@ curl http://localhost:5001/health
 
 ---
 
-## 3. Upload a PDF via WebUI
+## 4. Upload a PDF via WebUI
 
 Open **http://localhost:9621** in your browser.
 
@@ -85,8 +111,8 @@ Open **http://localhost:9621** in your browser.
 
 What happens internally:
 1. PDF is sent to Docling for parsing → extracts text blocks, images, tables, equations
-2. Each image/chart/table is described by the VLM (`gpt-4.1-nano`)
-3. All content (text + VLM descriptions) is chunked and entity-extracted into the knowledge graph
+2. Each image/chart/table is described by `llava:7b` running in Ollama
+3. All content (text + VLM descriptions) is chunked and entity-extracted by `qwen2.5:7b` into the knowledge graph
 
 You can watch it live:
 
@@ -104,7 +130,7 @@ Chunk 23 of 85 extracted 7 Ent + 11 Rel doc-xxx-mm-drawing-001
 
 ---
 
-## 4. Query the knowledge graph
+## 5. Query the knowledge graph
 
 Use the WebUI chat, or query the API directly:
 
@@ -114,13 +140,13 @@ curl -s -X POST http://localhost:9621/query \
   -d '{"query": "What do the charts show about AI investment trends?", "mode": "hybrid"}'
 ```
 
-The response will draw on both text and VLM-described image content.
+The response draws on both text and VLM-described image content.
 
 ---
 
-## 5. Standalone script (optional)
+## 6. Standalone script (optional)
 
-`process_document.py` runs the full multimodal pipeline outside of Docker, writing directly to the same `./data/rag_storage` directory.
+`process_document.py` runs the full multimodal pipeline outside of Docker, writing directly to `./data/rag_storage`. Useful for batch processing or scripted ingestion.
 
 ### Setup (once per machine)
 
@@ -129,14 +155,16 @@ uv sync --extra api
 uv pip install docling
 ```
 
-On **Windows without Developer Mode**, apply two patches to fix venv bugs:
+On **Windows without Developer Mode**, apply patches to fix venv bugs:
 
 ```powershell
-# Fix 1: raganything uses asdict() which misses runtime LLM config
-# Fix 2: raganything fallback returns 2-tuple but caller expects 3
-# Fix 3: huggingface_hub symlink fails with WinError 1314
 .venv\Scripts\python.exe patch_packages.py
 ```
+
+This fixes three bugs in the venv packages:
+1. `raganything` uses `asdict()` which misses runtime LLM config
+2. `raganything` fallback returns 2-tuple but caller expects 3
+3. `huggingface_hub` symlink fails with WinError 1314 on Windows
 
 ### Run
 
@@ -144,26 +172,38 @@ On **Windows without Developer Mode**, apply two patches to fix venv bugs:
 .venv\Scripts\python.exe process_document.py "path\to\file.pdf" --parser docling --output output
 ```
 
-The script reads `LLM_BINDING_API_KEY` and `LLM_BINDING_HOST` from `.env`.
+The script reads `LLM_MODEL`, `EMBEDDING_MODEL`, and `OLLAMA_HOST` (or `--ollama-host` flag) from the environment / `.env`.
 
 ---
 
 ## Environment variable reference
 
-| Variable | Required | Example | Notes |
-|---|---|---|---|
-| `LLM_BINDING_API_KEY` | Yes | `sk-...` | OpenAI or compatible key |
-| `LLM_MODEL` | Yes | `gpt-4.1-nano` | Must support vision |
-| `EMBEDDING_MODEL` | Yes | `text-embedding-3-large` | |
-| `EMBEDDING_DIM` | Yes | `3072` | Must match the model |
-| `VLM_PROCESS_ENABLE` | Yes | `true` | Master switch for image analysis |
-| `LIGHTRAG_PARSER` | Yes | `pdf:docling-iteP,docx:native-iteP,*:legacy-R` | Routes PDFs to Docling |
-| `DOCLING_ENDPOINT` | Yes | `http://docling:5001` | Internal Docker service name |
-| `VLM_LLM_MODEL` | No | `gpt-4o` | Override VLM model separately from LLM |
+| Variable | Default | Notes |
+|---|---|---|
+| `LLM_BINDING` | `ollama` | |
+| `LLM_BINDING_HOST` | `http://host.docker.internal:11434` | Ollama host reachable from Docker |
+| `LLM_MODEL` | `qwen2.5:7b` | Text LLM for extraction and queries |
+| `EMBEDDING_BINDING` | `ollama` | |
+| `EMBEDDING_MODEL` | `nomic-embed-text` | |
+| `EMBEDDING_DIM` | `768` | Must match the model (nomic=768) |
+| `EMBEDDING_USE_BASE64` | `false` | Must be `false` for Ollama |
+| `VLM_PROCESS_ENABLE` | `true` | Master switch for image analysis |
+| `VLM_LLM_BINDING` | `ollama` | |
+| `VLM_LLM_MODEL` | `llava:7b` | Vision model for image/chart description |
+| `VLM_LLM_BINDING_HOST` | `http://host.docker.internal:11434` | Works on Linux via `extra_hosts` in compose |
+| `VLM_LLM_TIMEOUT` | `900` | Seconds; CPU needs ~5 min/image, harmless on GPU |
+| `LIGHTRAG_PARSER` | `pdf:docling-iteP,...` | Routes PDFs to Docling with full modality |
+| `DOCLING_ENDPOINT` | `http://docling:5001` | Internal Docker service name — do not change |
 
 ---
 
 ## Troubleshooting
+
+**Ollama connection refused from Docker**
+Ensure Ollama is running on the host (`ollama serve` or the desktop app). The container reaches it via `host.docker.internal:11434` — this works automatically on Windows/Mac Docker Desktop. On Linux, add `--add-host=host.docker.internal:host-gateway` to the Docker run command or the compose file.
+
+**Wrong embedding dimension error on startup**
+`EMBEDDING_DIM` must match the model: `nomic-embed-text`=768, `bge-m3`=1024, `text-embedding-3-large`=3072. Mismatch causes a startup error.
 
 **Docling parse fails with HTTP 404**
 Wrong image. Ensure `docker-compose.yml` uses `ghcr.io/docling-project/docling-serve:main`, not `ghcr.io/ds4sd/docling-serve:latest` (different API version).
@@ -171,8 +211,8 @@ Wrong image. Ensure `docker-compose.yml` uses `ghcr.io/docling-project/docling-s
 **No images extracted from PDF**
 Check `LIGHTRAG_PARSER` includes the `i` flag (e.g. `pdf:docling-iteP`). Without `i`, images are skipped even with `VLM_PROCESS_ENABLE=true`.
 
-**VLM role not configured**
-If `VLM_LLM_*` variables are not set, the VLM role inherits from `LLM_BINDING` / `LLM_MODEL`. Ensure that model is vision-capable.
+**VLM not using llava**
+If `VLM_LLM_*` variables are missing, the VLM role falls back to the base `LLM_MODEL`. Set `VLM_LLM_BINDING=ollama` and `VLM_LLM_MODEL=llava:7b` explicitly.
 
 **process_document.py: `role_llm_funcs` KeyError**
 Run `patch_packages.py` to fix the `asdict()` bug in `raganything/modalprocessors.py`.
